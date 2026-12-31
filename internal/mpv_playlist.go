@@ -2,6 +2,7 @@ package internal
 
 import (
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -478,7 +479,13 @@ func (c *MPVPlaylistController) loadTitledPlaceholders(slots []playlistSlot, mov
 
 	beforeCount, _ := c.playlistCount()
 
-	if _, err := MPVSendCommand(c.socket, []interface{}{"loadlist", path, "append"}); err != nil {
+	// mpv refuses to play av:// rows that come from a playlist file. It marks
+	// the rows while it reads the file, so lift the check for this one only.
+	allowed := mpvBoolProperty(c.socket, "load-unsafe-playlists")
+	_, _ = MPVSendCommand(c.socket, []interface{}{"set_property", "load-unsafe-playlists", true})
+	_, err = MPVSendCommand(c.socket, []interface{}{"loadlist", path, "append"})
+	_, _ = MPVSendCommand(c.socket, []interface{}{"set_property", "load-unsafe-playlists", allowed})
+	if err != nil {
 		return fmt.Errorf("loadlist: %w", err)
 	}
 
@@ -564,12 +571,13 @@ func containsInt(nums []int, want int) bool {
 	return false
 }
 
+// playlistPos returns mpv's playlist index, or -1 while mpv is idle.
 func (c *MPVPlaylistController) playlistPos() (int, error) {
 	v, err := MPVSendCommand(c.socket, []interface{}{"get_property", "playlist-pos"})
 	if err != nil {
 		return -1, err
 	}
-	return int(mpvNumber(v) + 0.5), nil
+	return int(math.Round(mpvNumber(v))), nil
 }
 
 func (c *MPVPlaylistController) playlistCount() (int, error) {
@@ -737,6 +745,18 @@ func (c *MPVPlaylistController) watchPlaylistSelection() {
 		// episode explicitly; when the list is exhausted hand back to the
 		// TUI finish flow. Guarded on a stable pos so a mid-jump eof blip
 		// cannot double-advance: placeholders take the branch above first.
+		//
+		// Without keep-open mpv unloads that last entry and goes idle instead.
+		// The entries are still listed then; after a "stop" they are gone.
+		if c.built && posErr == nil && pos < 0 {
+			if count, err := c.playlistCount(); err == nil && count > 0 {
+				c.advancePastNaturalEnd()
+				if c.yielded.Load() {
+					return
+				}
+				continue
+			}
+		}
 		if !isPlaceholderPath(path) && posErr == nil && pos == c.lastPos {
 			// A paused player at the last frame (reading credits) is not an
 			// unattended end: wait for resume instead of advancing away.
